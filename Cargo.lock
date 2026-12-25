@@ -1059,6 +1059,7 @@ dependencies = [
  "axum",
  "base64",
  "flate2",
+ "futures-util",
  "reqwest",
  "serde",
  "tokio",

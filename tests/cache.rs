@@ -215,3 +215,53 @@ async fn concurrent_requests_for_one_source_cause_one_fetch() {
     }
     assert_eq!(source.hits(), 1, "a cold cache under load must not stampede the source");
 }
+
+#[tokio::test]
+async fn a_slow_source_serves_the_cached_links_before_the_client_gives_up() {
+    let source = MockSource::start("vless://A@1.1.1.1:443#node").await;
+    let cache = cache(Duration::from_millis(20), Duration::from_secs(60))
+        .with_refresh_limits(Duration::from_millis(100), Duration::from_secs(60));
+    collect(&cache, &[&source.url]).await;
+
+    source.set_delay(Duration::from_secs(30));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let answer = tokio::time::timeout(Duration::from_secs(5), collect(&cache, &[&source.url])).await;
+    assert_eq!(answer.expect("the client gave up"), vec!["vless://A@1.1.1.1:443#node"]);
+}
+
+#[tokio::test]
+async fn a_failed_source_is_left_alone_for_a_while() {
+    let source = MockSource::start("vless://A@1.1.1.1:443#first").await;
+    let cache = cache(Duration::from_millis(20), Duration::from_secs(60))
+        .with_refresh_limits(Duration::from_secs(5), Duration::from_millis(500));
+    collect(&cache, &[&source.url]).await;
+
+    source.set_status(500);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    for _ in 0..3 {
+        assert_eq!(collect(&cache, &[&source.url]).await, vec!["vless://A@1.1.1.1:443#first"]);
+    }
+    assert_eq!(source.hits(), 2, "one failed refresh, not one per request");
+
+    source.set_status(200);
+    source.set_body("vless://A@1.1.1.1:443#second");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(collect(&cache, &[&source.url]).await, vec!["vless://A@1.1.1.1:443#second"]);
+}
+
+#[tokio::test]
+async fn slow_sources_are_waited_for_together() {
+    let good = MockSource::start("vless://A@1.1.1.1:443#node").await;
+    let slow = [MockSource::start("").await, MockSource::start("").await, MockSource::start("").await];
+    for source in &slow {
+        source.set_delay(Duration::from_secs(30));
+    }
+    let cache = cache(Duration::from_secs(60), Duration::from_secs(60))
+        .with_refresh_limits(Duration::from_secs(1), Duration::from_secs(60));
+
+    let started = std::time::Instant::now();
+    let links = collect(&cache, &[&slow[0].url, &slow[1].url, &slow[2].url, &good.url]).await;
+    assert_eq!(links, vec!["vless://A@1.1.1.1:443#node"]);
+    assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+}

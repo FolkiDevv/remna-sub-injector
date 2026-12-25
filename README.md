@@ -313,6 +313,11 @@ from the response. Either way the other sources of the rule are unaffected, and 
 source went stale. This matters because the alternative is silent: before caching, a source being
 down meant the client simply got a subscription without your extra nodes.
 
+A refresh that takes longer than 5 seconds counts as failed. The client waits for the refresh, and
+the Remnawave subscription page gives up on the injector after 10 seconds, so a slow source must
+not use up that time. After a failure the source is left alone for a minute: requests in between
+get the cached links at once.
+
 ## Fetching a links source
 
 A links source that is an `http(s)://` URL is usually another subscription panel, and a panel

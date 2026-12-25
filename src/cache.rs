@@ -11,6 +11,8 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use futures_util::future::join_all;
+
 use crate::{
     links::{
         parse_links_payload, source_kind, source_label, LinksError, SourceKind, TtlPolicy,
@@ -18,6 +20,15 @@ use crate::{
     source_headers::SourceHeaders,
     MAX_BODY_SIZE,
 };
+
+/// How long one refresh of a URL source may take, format retries included. A client waits while
+/// its request refreshes a source, and the one in front of the injector gives up too: the Remnawave
+/// subscription page after 10 seconds. It then drops the request and the refresh with it, so the
+/// refresh has to fail well before that for the cached links to be served at all.
+pub const REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a source is left alone after a failed refresh, so that during an outage one request
+/// in a while waits for it, not every one.
+pub const RETRY_AFTER: Duration = Duration::from_secs(60);
 
 /// What a source contributed to this response.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,7 +69,14 @@ struct Entry {
     validator: Validator,
 }
 
-type Slot = Arc<tokio::sync::Mutex<Option<Entry>>>;
+#[derive(Default)]
+struct SlotState {
+    entry: Option<Entry>,
+    /// When the last refresh of a URL source failed; cleared by the next one that succeeds.
+    failed_at: Option<Instant>,
+}
+
+type Slot = Arc<tokio::sync::Mutex<SlotState>>;
 
 pub struct LinksCache {
     /// One slot per source. The map lock is held only long enough to hand out a slot; the slot
@@ -67,6 +85,8 @@ pub struct LinksCache {
     slots: Mutex<HashMap<String, Slot>>,
     ttl_policy: TtlPolicy,
     max_stale: Duration,
+    refresh_timeout: Duration,
+    retry_after: Duration,
     /// Put on every fetch of a URL source. The same set for every client, which is what keeps a
     /// slot keyed on the source URL alone honest.
     source_headers: SourceHeaders,
@@ -82,6 +102,8 @@ impl LinksCache {
             slots: Mutex::new(HashMap::new()),
             ttl_policy,
             max_stale,
+            refresh_timeout: REFRESH_TIMEOUT,
+            retry_after: RETRY_AFTER,
             source_headers: SourceHeaders::default(),
         }
     }
@@ -93,14 +115,22 @@ impl LinksCache {
         self
     }
 
+    /// Overrides [`REFRESH_TIMEOUT`] and [`RETRY_AFTER`], for tests that cannot wait them out.
+    pub fn with_refresh_limits(mut self, refresh_timeout: Duration, retry_after: Duration) -> Self {
+        self.refresh_timeout = refresh_timeout;
+        self.retry_after = retry_after;
+        self
+    }
+
     /// Every link a rule contributes, in the order its sources are configured, without
-    /// duplicates. Sources that cannot be read at all are left out.
+    /// duplicates. Sources that cannot be read at all are left out. They are read side by side, so
+    /// several slow ones cost a client no more time than one.
     pub async fn collect(&self, sources: &[String], client: &reqwest::Client) -> Vec<String> {
         let mut links: Vec<String> = Vec::new();
         let (mut fresh, mut stale, mut failed) = (0, 0, 0);
 
-        for source in sources {
-            let outcome = self.get(source, client).await;
+        let outcomes = join_all(sources.iter().map(|source| self.get(source, client))).await;
+        for outcome in outcomes {
             match outcome {
                 SourceOutcome::Fresh(_) => fresh += 1,
                 SourceOutcome::Stale(_) => stale += 1,
@@ -125,10 +155,10 @@ impl LinksCache {
 
     async fn get(&self, source: &str, client: &reqwest::Client) -> SourceOutcome {
         let slot = self.slot(source);
-        let mut entry = slot.lock().await;
+        let mut state = slot.lock().await;
         match source_kind(source) {
-            SourceKind::File => self.refresh_file(source, &mut entry).await,
-            SourceKind::Url => self.refresh_url(source, client, &mut entry).await,
+            SourceKind::File => self.refresh_file(source, &mut state.entry).await,
+            SourceKind::Url => self.refresh_url(source, client, &mut state).await,
         }
     }
 
@@ -191,15 +221,41 @@ impl LinksCache {
         &self,
         source: &str,
         client: &reqwest::Client,
-        entry: &mut Option<Entry>,
+        state: &mut SlotState,
     ) -> SourceOutcome {
         let label = source_label(source);
-        if let Some(cached) = entry.as_ref() {
+        if let Some(cached) = state.entry.as_ref() {
             if cached.stored_at.elapsed() < cached.ttl {
                 return SourceOutcome::Fresh(cached.links.clone());
             }
         }
+        if state.failed_at.is_some_and(|failed_at| failed_at.elapsed() < self.retry_after) {
+            return self.stale_or_failed(&label, &state.entry);
+        }
 
+        let refresh = self.fetch_links(source, &label, client, &mut state.entry);
+        let error = match tokio::time::timeout(self.refresh_timeout, refresh).await {
+            Ok(Ok(links)) => {
+                state.failed_at = None;
+                return SourceOutcome::Fresh(links);
+            }
+            Ok(Err(e)) => e,
+            Err(_) => format!("no answer within {:?}", self.refresh_timeout),
+        };
+        eprintln!("[sub-injector] links source {label} failed: {error}");
+        state.failed_at = Some(Instant::now());
+        self.stale_or_failed(&label, &state.entry)
+    }
+
+    /// Asks a URL source for its links, as one client after another until one is served a link
+    /// list, and stores the answer in `entry`. On an error `entry` is left as it was.
+    async fn fetch_links(
+        &self,
+        source: &str,
+        label: &str,
+        client: &reqwest::Client,
+        entry: &mut Option<Entry>,
+    ) -> Result<Vec<String>, String> {
         let remembered = entry.as_ref().and_then(|cached| cached.user_agent.clone());
         let mut first_format_error = None;
         for user_agent in self.user_agents(remembered.as_deref()) {
@@ -220,7 +276,7 @@ impl LinksCache {
                     let cached = entry.as_mut().expect("304 only follows a conditional request");
                     cached.stored_at = Instant::now();
                     cached.ttl = ttl;
-                    return SourceOutcome::Fresh(cached.links.clone());
+                    return Ok(cached.links.clone());
                 }
                 Ok(Fetched::Body { links, ttl, validator }) => {
                     if let Some(user_agent) = user_agent.as_deref() {
@@ -237,7 +293,7 @@ impl LinksCache {
                         ttl,
                         validator,
                     });
-                    return SourceOutcome::Fresh(links);
+                    return Ok(links);
                 }
                 // The source answered, but not with links. Another client may be served another
                 // format, so the remaining user-agents are worth a try before giving up. The
@@ -245,18 +301,11 @@ impl LinksCache {
                 Err(FetchError::Format(e)) => {
                     first_format_error.get_or_insert_with(|| e.to_string());
                 }
-                Err(FetchError::Other(e)) => {
-                    eprintln!("[sub-injector] links source {label} failed: {e}");
-                    return self.stale_or_failed(&label, entry);
-                }
+                Err(FetchError::Other(e)) => return Err(e),
             }
         }
 
-        eprintln!(
-            "[sub-injector] links source {label} failed: {}",
-            first_format_error.unwrap_or_else(|| LinksError::NoValidUris.to_string())
-        );
-        self.stale_or_failed(&label, entry)
+        Err(first_format_error.unwrap_or_else(|| LinksError::NoValidUris.to_string()))
     }
 
     /// The user-agents one refresh may try, in order: the one that last worked for this source,

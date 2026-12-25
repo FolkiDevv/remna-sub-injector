@@ -228,6 +228,8 @@ struct MockState {
     by_user_agent: Vec<(String, String)>,
     status: u16,
     headers: Vec<(String, String)>,
+    /// How long every answer takes.
+    delay: Duration,
     /// When set, a conditional request carrying this validator is answered with 304.
     etag: Option<String>,
     /// The headers of the last request that reached the source.
@@ -241,6 +243,7 @@ impl MockSource {
             by_user_agent: Vec::new(),
             status: 200,
             headers: Vec::new(),
+            delay: Duration::ZERO,
             etag: None,
             seen: Vec::new(),
         }));
@@ -268,6 +271,7 @@ impl MockSource {
                                 .collect();
                             state.clone()
                         };
+                        tokio::time::sleep(state.delay).await;
                         let if_none_match = headers.get("if-none-match").and_then(|v| v.to_str().ok());
                         if let (Some(etag), Some(sent)) = (state.etag.as_deref(), if_none_match) {
                             if etag == sent {
@@ -324,6 +328,10 @@ impl MockSource {
 
     pub fn set_status(&self, status: u16) {
         self.state.lock().unwrap().status = status;
+    }
+
+    pub fn set_delay(&self, delay: Duration) {
+        self.state.lock().unwrap().delay = delay;
     }
 
     pub fn set_header(&self, name: &str, value: &str) {
